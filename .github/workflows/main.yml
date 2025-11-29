@@ -1,0 +1,90 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Configure RDP Settings
+      - shell: powershell
+        run: |
+          # Enable Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 0 -Force
+
+          # Allow RDP - Disable NLA
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "SecurityLayer" -Value 0 -Force
+
+          # Firewall Rule
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User
+        shell: powershell
+        run: |
+          $password = [System.Web.Security.Membership]::GeneratePassword(16,4)
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          }
+          
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+
+          echo "RDP_USER=RDP" >> $env:GITHUB_ENV
+          echo "RDP_PASS=$password" >> $env:GITHUB_ENV
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          $ts = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" -OutFile $ts
+          Start-Process msiexec.exe -Wait -ArgumentList "/i `"$ts`" /quiet /norestart"
+          Remove-Item $ts
+
+      - name: Connect Tailscale
+        shell: powershell
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
+             --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
+             --hostname=gh-rdp-${env:GITHUB_RUN_ID}
+
+          $tsIP = ""
+          for ($i=0; $i -lt 10; $i++) {
+            $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 | Select-String "100.")
+            if ($tsIP) { break }
+            Start-Sleep 3
+          }
+
+          if (-not $tsIP) { Write-Error "TS IP Not Found"; exit 1 }
+
+          echo "TAILSCALE_IP=$($tsIP.Line)" >> $env:GITHUB_ENV
+
+      - name: Show RDP Access Info
+        shell: powershell
+        run: |
+          Write-Host ""
+          Write-Host "===== CONNECT USING RDP =====" -ForegroundColor Cyan
+          Write-Host "IP: $env:TAILSCALE_IP"
+          Write-Host "User: $env:RDP_USER"
+          Write-Host "Pass: $env:RDP_PASS"
+          Write-Host "============================="
+          Write-Host ""
+
+      - name: Keep Alive
+        shell: powershell
+        run: |
+          while ($true) {
+            Write-Host "[$(Get-Date)] RDP Active..."
+            Start-Sleep -Seconds 60
+          }
